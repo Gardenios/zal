@@ -1,5 +1,5 @@
 // Офлайн-кэш приложения. При выпуске новой версии увеличьте VERSION.
-const VERSION = 'zal-v1';
+const VERSION = 'zal-v2';
 const FILES = ['./', 'index.html', 'style.css', 'app.js', 'xlsx.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {

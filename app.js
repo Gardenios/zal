@@ -2,12 +2,28 @@ import { readXlsx, parseProgram, slug, clean } from './xlsx.js';
 
 // ================= хранилище =================
 const KEY = 'zal.v1';
-const fresh = () => ({ v: 1, program: null, ex: {}, sessions: [], active: null, steps: {}, settings: { sound: true, vibrate: true, wake: false, theme: 'auto', lastExport: null } });
+const PERIOD = () => ({ on: false, hardWeeks: 2, lightWeeks: 1, start: null, startIndex: 0, mode: 'weight', weightDrop: 25, repsDrop: 2 });
+const fresh = () => ({ v: 1, program: null, ex: {}, sessions: [], active: null, steps: {}, settings: { sound: true, vibrate: true, wake: false, theme: 'auto', lastExport: null, periodization: PERIOD() } });
+function normalize(j) {
+  const b = fresh();
+  const s = { ...b, ...j, settings: { ...b.settings, ...(j.settings || {}) } };
+  const per = { ...PERIOD(), ...(j.settings?.periodization || {}) };
+  per.on = !!per.on;
+  per.hardWeeks = Math.max(1, Math.round(+per.hardWeeks) || 2);
+  per.lightWeeks = Math.max(1, Math.round(+per.lightWeeks) || 1);
+  per.startIndex = Math.max(0, Math.round(+per.startIndex) || 0);
+  per.start = per.start == null ? null : (+per.start || null);
+  per.mode = per.mode === 'reps' ? 'reps' : 'weight';
+  per.weightDrop = Math.min(50, Math.max(10, Math.round((+per.weightDrop || 25) / 5) * 5));
+  per.repsDrop = Math.min(6, Math.max(1, Math.round(+per.repsDrop) || 2));
+  s.settings.periodization = per;
+  return s;
+}
 let S = load();
 function load() {
   try {
     const j = JSON.parse(localStorage.getItem(KEY));
-    if (j && j.v === 1) return { ...fresh(), ...j, settings: { ...fresh().settings, ...j.settings } };
+    if (j && j.v === 1) return normalize(j);
   } catch (e) { /* пусто или повреждено */ }
   return fresh();
 }
@@ -31,8 +47,15 @@ const fmtN = (x) => (x == null ? '' : String(r2(x)).replace('.', ','));
 const fmtW = (x) => (x == null ? '—' : fmtN(x));
 const dShort = (t) => new Date(t).toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' }).replace('.', '');
 const dLong = (t) => new Date(t).toLocaleDateString('ru-RU', { weekday: 'short', day: 'numeric', month: 'long' });
+const dFull = (t) => new Date(t).toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric' });
+const hhmm = (t) => { const d = new Date(t); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
 const dayKey = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 const startOfDay = (t) => { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); };
+const weekStart = (t) => { const d = new Date(startOfDay(t)); const wd = (d.getDay() + 6) % 7; d.setDate(d.getDate() - wd); return d.getTime(); };
+const monthStart = (t) => { const d = new Date(t); return new Date(d.getFullYear(), d.getMonth(), 1).getTime(); };
+const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+const PHASE_LABEL = { hard: 'Отказная', light: 'Лёгкая' };
+const phaseLabel = (p) => PHASE_LABEL[p] || '—';
 function ago(t) {
   const n = Math.round((startOfDay(Date.now()) - startOfDay(t)) / 864e5);
   return n === 0 ? 'сегодня' : n === 1 ? 'вчера' : `${n} дн. назад`;
@@ -59,7 +82,7 @@ function toast(msg) {
 }
 
 // Нижний лист с кнопками. Возвращает ключ нажатой кнопки (или null) и корневой элемент.
-function sheet({ title, text = '', body = '', buttons = [] }) {
+function sheet({ title, text = '', body = '', buttons = [], focus = true }) {
   return new Promise((resolve) => {
     const bg = document.createElement('div');
     bg.className = 'sheet-bg';
@@ -74,8 +97,10 @@ function sheet({ title, text = '', body = '', buttons = [] }) {
     });
     document.body.append(bg);
     bg._resolve = done;
-    const f = bg.querySelector('input,textarea');
-    if (f) setTimeout(() => f.focus(), 50);
+    if (focus) {
+      const f = bg.querySelector('input,textarea');
+      if (f) setTimeout(() => f.focus(), 50);
+    }
   });
 }
 
@@ -85,6 +110,35 @@ const activeSession = () => S.sessions.find((s) => s.id === S.active && !s.end) 
 const sessionById = (id) => S.sessions.find((s) => s.id === id);
 const findDay = (id) => S.program?.days.find((d) => d.id === id);
 
+function cyclePhases() {
+  const p = S.settings.periodization;
+  const h = Math.max(1, Math.round(+p.hardWeeks) || 1);
+  const l = Math.max(1, Math.round(+p.lightWeeks) || 1);
+  return [...Array(h).fill('hard'), ...Array(l).fill('light')];
+}
+
+/** Фаза следующей тренировки: недели без тренировок цикл не сдвигают. */
+function phaseForNow(t = Date.now()) {
+  const p = S.settings.periodization;
+  if (!p.on) return null;
+  const phases = cyclePhases();
+  const start = +p.start || 0;
+  const last = finished().find((s) => s.phaseIndex != null && s.start >= start && s.start <= t);
+  let idx;
+  if (!last) idx = +p.startIndex || 0;
+  else idx = weekStart(last.start) === weekStart(t) ? +last.phaseIndex : +last.phaseIndex + 1;
+  idx = ((idx % phases.length) + phases.length) % phases.length;
+  return { phase: phases[idx], index: idx };
+}
+
+function phaseOptionLabel(phases, i) {
+  const ph = phases[i];
+  const total = phases.filter((x) => x === ph).length;
+  if (total < 2) return phaseLabel(ph);
+  const pos = phases.slice(0, i + 1).filter((x) => x === ph).length;
+  return `${phaseLabel(ph)} · неделя ${pos}`;
+}
+
 function guessStep(name) { return /гантел/i.test(name) ? 2 : 2.5; }
 function ensureEx(exId, name) {
   if (!S.ex[exId]) S.ex[exId] = { name, step: guessStep(name), note: '' };
@@ -92,14 +146,26 @@ function ensureEx(exId, name) {
   return S.ex[exId];
 }
 
-/** Последнее завершённое выполнение упражнения до момента before. */
-function lastPerf(exId, before = Infinity, skipId = null) {
+/** Последнее завершённое выполнение упражнения до момента before. phase='hard' пропускает лёгкие. */
+function lastPerf(exId, before = Infinity, skipId = null, phase = null) {
   for (const s of finished()) {
     if (s.start >= before || s.id === skipId) continue;
+    if (phase === 'hard' && s.phase === 'light') continue;
     const it = s.items.find((i) => i.exId === exId && i.sets.some((x) => x.done));
     if (it) return { s, it };
   }
   return null;
+}
+
+/** Для отказной — последняя отказная; если её нет, последняя любая с пометкой fallback. */
+function findLastFor(exId, before, skipId, phase) {
+  let last = lastPerf(exId, before, skipId, phase === 'hard' ? 'hard' : null);
+  let fallback = false;
+  if (phase === 'hard' && !last) {
+    last = lastPerf(exId, before, skipId, null);
+    fallback = !!last;
+  }
+  return { last, fallback };
 }
 function history(exId) {
   return finished().filter((s) => s.items.some((i) => i.exId === exId && i.sets.some((x) => x.done)))
@@ -128,18 +194,81 @@ function suggest(plan, last, step) {
   return { sets, hint };
 }
 
-function planItem(p, before = Date.now()) {
+function roundToStep(w, step) {
+  const s = +step || 2.5;
+  return r2(Math.round(w / s) * s);
+}
+
+function copySets(plan, lw, n) {
+  const [lo] = plan.reps || [8, 12];
+  return Array.from({ length: n }, (_, i) => {
+    const src = lw[Math.min(i, lw.length - 1)];
+    return { w: src.w, r: src.r || lo };
+  });
+}
+
+function fallbackSuggest(plan, last) {
+  const n = plan.sets || 2, [lo] = plan.reps || [8, 12];
+  const lw = last.it.sets.filter((x) => x.type === 'work' && x.done);
+  if (!lw.length) return { sets: Array.from({ length: n }, () => ({ w: null, r: lo })), hint: { text: 'Нет прошлой отказной — заполните веса вручную' } };
+  const src = last.s.phase === 'light' ? 'лёгкая' : 'последняя';
+  return { sets: copySets(plan, lw, n), hint: { text: `Нет прошлой отказной — взята ${src} ${dShort(last.s.start)}` } };
+}
+
+function lightSuggest(plan, last, step, per) {
+  const n = plan.sets || 2, [lo] = plan.reps || [8, 12];
+  const lw = last ? last.it.sets.filter((x) => x.type === 'work' && x.done) : [];
+  if (!lw.length) return { sets: Array.from({ length: n }, () => ({ w: null, r: lo })), hint: { text: 'Нет прошлой тренировки — заполните веса вручную' }, scale: 1 };
+  const srcName = last.s.phase === 'hard' ? 'отказной' : last.s.phase === 'light' ? 'лёгкой' : 'последней';
+  if (last.s.phase === 'light') return { sets: copySets(plan, lw, n), hint: { text: `Лёгкая неделя: по прошлой лёгкой ${dShort(last.s.start)}` }, scale: 1 };
+
+  const hasWeight = lw.some((x) => x.w != null && x.w > 0);
+  if ((per.mode || 'weight') === 'weight' && hasWeight) {
+    const drop = clamp(Math.round((+per.weightDrop || 25) / 5) * 5, 10, 50);
+    const k = 1 - drop / 100;
+    const sets = Array.from({ length: n }, (_, i) => {
+      const src = lw[Math.min(i, lw.length - 1)];
+      return { w: src.w != null ? roundToStep(src.w * k, step) : null, r: src.r || lo };
+    });
+    const from = lw[0]?.w, to = sets[0]?.w;
+    return { sets, scale: k, hint: { text: `Лёгкая неделя: −${drop}% от ${srcName} ${dShort(last.s.start)}${from != null && to != null ? ` (${fmtN(from)} → ${fmtN(to)} кг)` : ''}` } };
+  }
+
+  const drop = clamp(Math.round(+per.repsDrop) || 2, 1, 6);
+  const sets = Array.from({ length: n }, (_, i) => {
+    const src = lw[Math.min(i, lw.length - 1)];
+    return { w: src.w, r: Math.max(1, (src.r || lo) - drop) };
+  });
+  return { sets, scale: 1, hint: { text: `Лёгкая неделя: −${drop} повт. от ${srcName} ${dShort(last.s.start)}` } };
+}
+
+function warmFrom(last, step, scale = 1) {
+  if (!last) return [];
+  return last.it.sets.filter((x) => x.type === 'warmup' && x.done).map((x) => ({
+    type: 'warmup',
+    w: x.w != null ? (scale === 1 ? x.w : roundToStep(x.w * scale, step)) : x.w,
+    r: x.r, fail: false, done: false,
+  }));
+}
+
+function planItem(p, before = Date.now(), phase = null) {
   const ex = ensureEx(p.exId, p.name);
   if (p.kind === 'time') return { exId: p.exId, name: p.name, kind: 'time', plan: { minutes: p.minutes }, sets: [{ type: 'time', min: p.minutes ?? null, done: false }] };
-  const last = lastPerf(p.exId, before);
   const plan = { sets: p.sets, reps: p.reps, rir: p.rir, rest: p.rest };
-  const sg = suggest(plan, last, ex.step);
-  const warm = last ? last.it.sets.filter((x) => x.type === 'warmup' && x.done).map((x) => ({ type: 'warmup', w: x.w, r: x.r, fail: false, done: false })) : [];
+  const found = findLastFor(p.exId, before, null, phase);
+  const last = found.last;
+  let sg;
+  if (phase === 'light') sg = lightSuggest(plan, last, ex.step, S.settings.periodization);
+  else if (phase === 'hard' && found.fallback && last) sg = fallbackSuggest(plan, last);
+  else sg = suggest(plan, last, ex.step);
+  const warm = warmFrom(last, ex.step, sg.scale ?? 1);
   return { exId: p.exId, name: p.name, kind: 'strength', plan, hint: sg.hint, sets: [...warm, ...sg.sets.map((x) => ({ type: 'work', w: x.w, r: x.r, fail: false, done: false }))] };
 }
 
 function startSession(day) {
-  const s = { id: uid(), dayId: day.id, dayName: day.name, start: Date.now(), end: null, items: day.items.map((p) => planItem(p)) };
+  const now = Date.now();
+  const ph = phaseForNow(now);
+  const s = { id: uid(), dayId: day.id, dayName: day.name, start: now, end: null, phase: ph?.phase || null, phaseIndex: ph?.index ?? null, items: day.items.map((p) => planItem(p, now, ph?.phase)) };
   S.sessions.push(s); S.active = s.id; save();
   location.hash = '#/w/' + s.id;
 }
@@ -262,6 +391,8 @@ addEventListener('hashchange', () => render());
 function vHome() {
   const a = activeSession();
   let h = '<h1>Тренировка</h1>';
+  const ph = phaseForNow();
+  if (ph) h += `<div class="cyclebar"><span class="phase ${ph.phase}">${phaseLabel(ph.phase)}</span><small>неделя ${ph.index + 1} из ${cyclePhases().length}</small></div>`;
   if (a) h += `<a class="card hero" href="#/w/${a.id}"><small>Идёт тренировка · ${elapsed(a)} · подходов: ${doneSets(a)}</small><b>${esc(a.dayName)}</b><span class="go">Продолжить →</span></a>`;
   if (!S.program) {
     h += `<div class="card"><b>Загрузите программу</b><small>Таблица Excel от тренера (.xlsx) — дни и упражнения подхватятся автоматически. Или создайте программу вручную.</small>
@@ -292,8 +423,9 @@ function vHome() {
 // ---------- тренировка ----------
 function vWork(s) {
   const fin = !!s.end;
+  const ph = s.phase ? `<span class="phase ${s.phase}">${phaseLabel(s.phase)}</span> · ` : '';
   let h = `<div class="top"><a class="icon" href="#/${fin ? 'hist' : ''}" aria-label="Назад">‹</a>
-    <div class="tt"><b>${esc(s.dayName)}</b><small>${fin ? dLong(s.start) + ' · ' + elapsed(s) : 'идёт · ' + elapsed(s)}</small></div>
+    <div class="tt"><b>${esc(s.dayName)}</b><small>${ph}${fin ? `<button class="when" data-act="editWhen">${dLong(s.start)} · ${elapsed(s)}<span class="pencil">✎</span></button>` : `<span id="wclock">идёт · ${elapsed(s)}</span>`}</small></div>
     <button class="icon" data-act="wmenu" aria-label="Меню тренировки">⋯</button></div>`;
   h += s.items.map((it, i) => vItem(s, it, i)).join('');
   h += `<button class="btn wide" data-act="addEx">+ Добавить упражнение</button>`;
@@ -307,13 +439,13 @@ function vItem(s, it, i) {
   const complete = it.sets.length > 0 && it.sets.every((x) => x.done);
   const meta = it.kind === 'time' ? (p.minutes ? `${p.minutes} мин` : '')
     : [p.sets ? `${p.sets} × ${rng(p.reps)}` : '', p.rir ? `RIR ${p.rir}` : '', p.rest ? `отдых ${restTxt(p.rest)}` : ''].filter(Boolean).join(' · ');
-  const last = lastPerf(it.exId, s.start, s.id);
+  const { last, fallback } = it.kind === 'time' ? { last: lastPerf(it.exId, s.start, s.id), fallback: false } : findLastFor(it.exId, s.start, s.id, s.phase);
   let n = { warmup: 0, work: 0 };
-  const rows = it.sets.map((x, j) => vSet(x, j, x.type === 'time' ? 0 : ++n[x.type])).join('');
+  const rows = it.sets.map((x, j) => vSet(x, j, x.type === 'time' ? 0 : ++n[x.type], s.phase)).join('');
   return `<section class="ex ${complete ? 'complete' : ''}" data-i="${i}">
     <header><h3>${esc(it.name)}</h3><button class="icon" data-act="exmenu" aria-label="Меню упражнения">⋯</button></header>
     ${meta ? `<div class="meta">${meta}</div>` : ''}
-    ${last ? `<div class="last"><span>${dShort(last.s.start)}:</span> ${setsSummary(last.it)}</div>` : ''}
+    ${last ? `<div class="last"><span>${dShort(last.s.start)}${last.s.phase ? ' · ' + phaseLabel(last.s.phase) : ''}:</span> ${setsSummary(last.it)}${fallback ? ' <i class="muted">(нет прошлой отказной)</i>' : ''}</div>` : ''}
     ${!s.end && it.hint ? `<div class="hint ${it.hint.up ? 'up' : ''}">${esc(it.hint.text)}</div>` : ''}
     ${ex.note ? `<div class="note">📌 ${esc(ex.note)}</div>` : ''}
     <div class="sets">${rows}</div>
@@ -321,7 +453,7 @@ function vItem(s, it, i) {
   </section>`;
 }
 
-function vSet(x, j, k) {
+function vSet(x, j, k, phase) {
   if (x.type === 'time') {
     return `<div class="set time ${x.done ? 'done' : ''}" data-s="${j}"><span class="badge" style="display:flex;align-items:center;justify-content:center">⏱</span>
       <input data-f="min" inputmode="decimal" value="${fmtN(x.min)}" placeholder="мин" aria-label="Минуты"><span class="u">мин</span><span></span>
@@ -333,7 +465,7 @@ function vSet(x, j, k) {
     <input data-f="w" inputmode="decimal" value="${fmtN(x.w)}" placeholder="кг" aria-label="Вес, кг">
     <span class="u">×</span>
     <input data-f="r" inputmode="numeric" value="${x.r ?? ''}" placeholder="повт" aria-label="Повторы">
-    ${warm ? '<span></span>' : `<button class="fail ${x.fail ? 'on' : ''}" data-act="fail" aria-pressed="${!!x.fail}">Отказ</button>`}
+    ${warm || phase === 'light' ? '<span></span>' : `<button class="fail ${x.fail ? 'on' : ''}" data-act="fail" aria-pressed="${!!x.fail}">Отказ</button>`}
     <button class="chk" data-act="done" aria-label="Выполнен">✓</button></div>`;
 }
 
@@ -345,14 +477,14 @@ function rerenderItem(s, i) {
 // ---------- история ----------
 function vHist() {
   const list = finished();
-  let h = '<h1>История</h1>';
+  let h = '<div class="histhead"><h1>История</h1><button class="btn" data-act="export">Экспорт</button></div>';
   if (!list.length) return h + '<div class="card"><small>Пока нет завершённых тренировок.</small></div>';
   let month = '';
   for (const s of list) {
     const m = new Date(s.start).toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' });
     if (m !== month) { h += `<h2>${m}</h2>`; month = m; }
     const st = stats(s);
-    h += `<a class="card" href="#/w/${s.id}"><b>${esc(s.dayName)}</b><small>${dLong(s.start)} · ${elapsed(s)}</small>
+    h += `<a class="card" href="#/w/${s.id}"><b>${esc(s.dayName)}</b><small>${dLong(s.start)} · ${elapsed(s)}${s.phase ? ` · ${phaseLabel(s.phase)}` : ''}</small>
       <small>рабочих подходов: ${st.work}${st.fails ? ` · в отказ: ${st.fails}` : ''}${st.ton ? ` · тоннаж ${st.ton.toLocaleString('ru-RU')} кг` : ''}</small></a>`;
   }
   return h;
@@ -362,10 +494,10 @@ function vHist() {
 function progressPoints(exId) {
   return history(exId).map(({ s, it }) => {
     const d = it.sets.filter((x) => x.done);
-    if (it.kind === 'time') return { t: s.start, v: d.reduce((a, x) => a + (x.min || 0), 0), it };
+    if (it.kind === 'time') return { t: s.start, v: d.reduce((a, x) => a + (x.min || 0), 0), it, s };
     const wk = d.filter((x) => x.type === 'work');
     const v = ui.metric === 'e' ? Math.max(0, ...wk.map((x) => e1rm(x.w, x.r) || 0)) : Math.max(0, ...wk.map((x) => x.w || 0));
-    return { t: s.start, v: r2(v), it };
+    return { t: s.start, v: r2(v), it, s };
   }).filter((p) => p.v > 0);
 }
 
@@ -416,7 +548,7 @@ function drawChart() {
     ${xl.map((p, i) => `<text x="${x(p.t)}" y="${H - 8}" text-anchor="${i === 0 ? 'start' : i === xl.length - 1 ? 'end' : 'middle'}" font-size="11" fill="var(--muted)">${dShort(p.t)}</text>`).join('')}
     <path d="${pts.map((p, i) => `${i ? 'L' : 'M'}${x(p.t).toFixed(1)},${y(p.v).toFixed(1)}`).join('')}" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
     <line id="cx" y1="${m.t}" y2="${H - m.b}" stroke="var(--muted)" stroke-width="1" stroke-dasharray="3 3" visibility="hidden"/>
-    ${pts.map((p, i) => `<circle data-p="${i}" cx="${x(p.t)}" cy="${y(p.v)}" r="4" fill="var(--accent)" stroke="var(--surface)" stroke-width="2"/>`).join('')}
+    ${pts.map((p, i) => `<circle data-p="${i}" cx="${x(p.t)}" cy="${y(p.v)}" r="4" fill="${p.s?.phase === 'light' ? 'var(--warm)' : 'var(--accent)'}" stroke="var(--surface)" stroke-width="2"/>`).join('')}
     <rect x="0" y="0" width="${W}" height="${H}" fill="transparent" id="hit"/></svg><div class="tip" hidden></div>`;
   const tip = el.querySelector('.tip'), cx = el.querySelector('#cx'), svg = el.querySelector('svg');
   const show = (e) => {
@@ -426,7 +558,7 @@ function drawChart() {
     cx.setAttribute('x1', x(p.t)); cx.setAttribute('x2', x(p.t)); cx.setAttribute('visibility', 'visible');
     svg.querySelectorAll('circle').forEach((c) => c.setAttribute('r', +c.dataset.p === bi ? 6 : 4));
     tip.hidden = false;
-    tip.innerHTML = `<b>${fmtN(p.v)} ${unit}</b> · ${dShort(p.t)}<br>${setsSummary(p.it).replace(/<span class="wu">.*?<\/span>/, '')}`;
+    tip.innerHTML = `<b>${fmtN(p.v)} ${unit}</b> · ${dShort(p.t)}${p.s?.phase ? ' · ' + phaseLabel(p.s.phase) : ''}<br>${setsSummary(p.it).replace(/<span class="wu">.*?<\/span>/, '')}`;
     const left = Math.min(Math.max((x(p.t) / W) * r.width, 70), r.width - 70);
     tip.style.left = left + 4 + 'px';
   };
@@ -436,25 +568,41 @@ function drawChart() {
 
 // ---------- настройки ----------
 function vSettings() {
-  const st = S.settings, p = S.program;
+  const st = S.settings, p = S.program, per = st.periodization;
   const lastExp = st.lastExport ? ago(st.lastExport) : 'ни разу';
   const items = p ? p.days.reduce((a, d) => a + d.items.length, 0) : 0;
+  const ph = phaseForNow(), cyc = cyclePhases();
+  const nowText = ph ? `${phaseLabel(ph.phase)} · неделя ${ph.index + 1} из ${cyc.length}` : '';
+  const perCard = `<h2>Периодизация</h2><div class="card" style="padding:0 14px">
+    <label class="set-row" ${per.on ? '' : 'style="border:0"'}><span>Цикл недель</span><input type="checkbox" data-f="per" data-k="on" ${per.on ? 'checked' : ''}></label>
+    ${per.on ? `
+      <label class="set-row"><span>Отказных недель</span><input class="field" style="width:84px" type="number" min="1" max="12" data-f="per" data-k="hardWeeks" value="${per.hardWeeks}"></label>
+      <label class="set-row"><span>Лёгких недель</span><input class="field" style="width:84px" type="number" min="1" max="12" data-f="per" data-k="lightWeeks" value="${per.lightWeeks}"></label>
+      <label class="set-row"><span>Лёгкая неделя: что снижать</span><select data-f="per" data-k="mode"><option value="weight" ${per.mode !== 'reps' ? 'selected' : ''}>вес</option><option value="reps" ${per.mode === 'reps' ? 'selected' : ''}>повторы</option></select></label>
+      <label class="set-row"><span>Снижение веса, %</span><input class="field" style="width:84px" type="number" min="10" max="50" step="5" data-f="per" data-k="weightDrop" value="${per.weightDrop}"></label>
+      <label class="set-row"><span>Снижение повторов</span><input class="field" style="width:84px" type="number" min="1" max="6" data-f="per" data-k="repsDrop" value="${per.repsDrop}"></label>
+      <div class="row" style="margin:10px 0"><button class="btn" data-act="per-reset">Начать цикл с текущей недели</button></div>
+      <small style="display:block;padding-bottom:10px">Сейчас: ${nowText}. Пропущенная неделя цикл не сдвигает; если текущая фаза другая — «Начать цикл с текущей недели».</small>
+    ` : `<small style="display:block;padding:0 0 12px">Цикл: отказных недель — ${per.hardWeeks}, лёгких — ${per.lightWeeks}. Лёгкая неделя не смешивается с отказной в рекомендациях.</small>`}
+  </div>`;
   return `<h1>Настройки</h1>
   <h2>Программа</h2><div class="card">${p ? `<b>${esc(p.name)}</b><small>${p.days.length} дн. · ${items} упражнений</small>` : '<small>Программа не загружена</small>'}
     <div class="row" style="margin-top:12px"><button class="btn primary" data-act="importXlsx">Импорт из Excel</button><a class="btn" href="#/edit">${p ? 'Редактировать' : 'Создать'}</a></div></div>
   <h2>Данные</h2><div class="card"><small>Всё хранится только на этом телефоне. Делайте резервную копию раз в неделю — последняя: <b style="display:inline;font-size:inherit">${lastExp}</b>.</small>
     <button class="btn wide primary" data-act="exportJson">Сохранить резервную копию</button>
-    <div class="row" style="margin-top:8px"><button class="btn" data-act="importJson">Восстановить</button><button class="btn" data-act="exportCsv">Выгрузить CSV</button></div></div>
+    <div class="row" style="margin-top:8px"><button class="btn" data-act="importJson">Восстановить</button><button class="btn" data-act="export">Выгрузить историю</button></div></div>
   <h2>Тренировка</h2><div class="card" style="padding:0 14px">
     <label class="set-row"><span>Звук в конце отдыха</span><input type="checkbox" data-f="opt" data-k="sound" ${st.sound ? 'checked' : ''}></label>
     <label class="set-row"><span>Вибрация в конце отдыха</span><input type="checkbox" data-f="opt" data-k="vibrate" ${st.vibrate ? 'checked' : ''}></label>
     <label class="set-row"><span>Не гасить экран во время тренировки</span><input type="checkbox" data-f="opt" data-k="wake" ${st.wake ? 'checked' : ''}></label>
     <label class="set-row" style="border:0"><span>Тема</span><select data-f="theme"><option value="auto" ${st.theme === 'auto' ? 'selected' : ''}>как в системе</option><option value="light" ${st.theme === 'light' ? 'selected' : ''}>светлая</option><option value="dark" ${st.theme === 'dark' ? 'selected' : ''}>тёмная</option></select></label></div>
+  ${perCard}
   <h2>Как пользоваться</h2><div class="card"><small>
     <b style="display:inline;font-size:inherit">П</b> — подводящий подход, <b style="display:inline;font-size:inherit">Р</b> — рабочий. Нажмите на метку, чтобы сменить тип, повторить или удалить подход.<br>
-    <b style="display:inline;font-size:inherit">Отказ</b> — подход до отказа (сразу отмечает его выполненным).<br>
+    <b style="display:inline;font-size:inherit">Отказ</b> — подход до отказа (сразу отмечает его выполненным). В лёгкую неделю отказных подходов нет.<br>
     <b style="display:inline;font-size:inherit">✓</b> — подход сделан, запускается таймер отдыха.<br>
-    Вес и повторы заранее подставлены из прошлой тренировки; если все рабочие подходы добрали верх диапазона, вес увеличивается на шаг упражнения (меню ⋯ упражнения).</small></div>
+    Вес и повторы заранее подставлены из прошлой тренировки; если все рабочие подходы добрали верх диапазона, вес увеличивается на шаг упражнения (меню ⋯ упражнения).<br>
+    Дату завершённой тренировки можно изменить в меню ⋯ или нажатием на дату. Экспорт истории — кнопка «Экспорт» на вкладке «История».</small></div>
   <button class="btn wide danger" data-act="wipe">Стереть все данные</button>`;
 }
 
@@ -514,6 +662,7 @@ app.addEventListener('change', (e) => {
   const f = e.target.dataset.f;
   if (f === 'pex') { location.hash = '#/prog/' + encodeURIComponent(e.target.value); }
   if (f === 'opt') { S.settings[e.target.dataset.k] = e.target.checked; save(); if (e.target.dataset.k === 'sound') unlockAudio(); }
+  if (f === 'per') onPeriodEdit(e.target);
   if (f === 'theme') { S.settings.theme = e.target.value; applyTheme(); save(); }
   if (e.target.dataset.pe === 'kind') { onProgramEdit(e.target, 'kind'); render(true); }
 });
@@ -533,6 +682,25 @@ function onProgramEdit(el, pe) {
   else if (pe === 'reps' || pe === 'rest') it[pe] = parseRange(v) || it[pe];
   else if (pe === 'rir') it.rir = v.trim() || null;
   save();
+}
+
+function onPeriodEdit(el) {
+  const p = S.settings.periodization, k = el.dataset.k;
+  if (k === 'on') {
+    const was = p.on;
+    p.on = el.checked;
+    if (p.on && !was) { p.start = Date.now(); p.startIndex = 0; }
+  } else if (k === 'hardWeeks' || k === 'lightWeeks') {
+    p[k] = clamp(Math.round(+el.value) || 1, 1, 12);
+  } else if (k === 'weightDrop') {
+    p[k] = clamp(Math.round((+el.value || 25) / 5) * 5, 10, 50);
+  } else if (k === 'repsDrop') {
+    p[k] = clamp(Math.round(+el.value) || 2, 1, 6);
+  } else if (k === 'mode') {
+    p.mode = el.value === 'reps' ? 'reps' : 'weight';
+  }
+  save();
+  render(true);
 }
 
 app.addEventListener('click', async (e) => {
@@ -562,9 +730,12 @@ app.addEventListener('click', async (e) => {
       return startSession({ id: 'free', name: 'Свободная тренировка', items: [] });
     }
     case 'done': case 'fail': {
+      if (act === 'fail' && s.phase === 'light') return toast('В лёгкой фазе нет отказных подходов');
       const was = x.done;
       if (act === 'fail') { x.fail = !x.fail; if (x.fail) x.done = true; }
       else x.done = !x.done;
+      if (x.done) { if (!x.doneAt && !s.end) x.doneAt = Date.now(); }
+      else delete x.doneAt;
       save(); rerenderItem(s, i);
       if (x.done && !was && !s.end) {
         const rest = x.type === 'warmup' ? Math.min(60, it.plan?.rest?.[0] || 60) : it.plan?.rest?.[0] || 90;
@@ -585,7 +756,7 @@ app.addEventListener('click', async (e) => {
       const r = await sheet({ title: `${warm ? 'Подводящий' : 'Рабочий'} подход`, text: `${fmtW(x.w)} кг × ${x.r ?? '—'}`, buttons: [
         { key: 'type', label: warm ? 'Сделать рабочим' : 'Сделать подводящим' }, { key: 'dup', label: 'Повторить подход' }, { key: 'del', label: 'Удалить подход', cls: 'danger' }] });
       if (r.key === 'type') { x.type = warm ? 'work' : 'warmup'; if (!warm) x.fail = false; }
-      if (r.key === 'dup') it.sets.splice(j + 1, 0, { ...x, done: !!s.end, fail: false });
+      if (r.key === 'dup') { const copy = { ...x, done: !!s.end, fail: false }; delete copy.doneAt; it.sets.splice(j + 1, 0, copy); }
       if (r.key === 'del') it.sets.splice(j, 1);
       if (r.key) { save(); rerenderItem(s, i); }
       return;
@@ -616,7 +787,13 @@ app.addEventListener('click', async (e) => {
     }
     case 'addEx': return addExercise(s);
     case 'wmenu': {
-      const r = await sheet({ title: s.dayName, buttons: [{ key: 'del', label: 'Удалить тренировку', cls: 'danger' }] });
+      const buttons = [];
+      if (s.end) buttons.push({ key: 'when', label: 'Дата и время' });
+      if (S.settings.periodization.on || s.phase) buttons.push({ key: 'phase', label: `Фаза: ${phaseLabel(s.phase)}` });
+      buttons.push({ key: 'del', label: 'Удалить тренировку', cls: 'danger' });
+      const r = await sheet({ title: s.dayName, buttons });
+      if (r.key === 'when') return editWhen(s);
+      if (r.key === 'phase') return editPhase(s);
       if (r.key === 'del') {
         const c = await sheet({ title: 'Удалить тренировку?', text: 'Все подходы этой тренировки будут удалены без возможности восстановления.', buttons: [{ key: 'y', label: 'Удалить', cls: 'danger' }] });
         if (c.key === 'y') { S.sessions = S.sessions.filter((z) => z.id !== s.id); if (S.active === s.id) S.active = null; save(); stopRest(); location.hash = '#/'; }
@@ -628,7 +805,17 @@ app.addEventListener('click', async (e) => {
     case 'importXlsx': return pickFile('.xlsx', importXlsx);
     case 'importJson': return pickFile('.json,application/json', importJson);
     case 'exportJson': return exportJson();
-    case 'exportCsv': return exportCsv();
+    case 'export': case 'exportCsv': return openExport();
+    case 'editWhen': return editWhen(s);
+    case 'per-reset': {
+      const phases = cyclePhases(), cur = phaseForNow();
+      const r = await sheet({ title: 'Текущая неделя цикла', text: 'Цикл начнётся заново с текущей недели.', buttons: phases.map((ph, i) => ({ key: 'p' + i, label: `${cur?.index === i ? '✓ ' : ''}${phaseOptionLabel(phases, i)}` })) });
+      if (!r.key) return;
+      S.settings.periodization.start = Date.now();
+      S.settings.periodization.startIndex = +r.key.slice(1);
+      save(); render(true); toast('Цикл начат с текущей недели');
+      return;
+    }
     case 'newProgram': location.hash = '#/edit'; return;
     case 'wipe': {
       const c = await sheet({ title: 'Стереть все данные?', text: 'Программа, история и шаги будут удалены с этого телефона. Сначала сохраните резервную копию.', buttons: [{ key: 'y', label: 'Стереть', cls: 'danger' }] });
@@ -685,7 +872,7 @@ async function addExercise(s) {
     tpl = { exId: slug(name) || uid(), name, kind: 'strength', sets: 2, reps: [8, 12], rir: null, rest: [90, 120] };
   }
   if (!tpl) return;
-  const item = planItem(tpl, s.start);
+  const item = planItem(tpl, s.start, s.phase);
   if (s.end) item.sets.forEach((x) => { x.done = true; });
   s.items.push(item); save(); render(true);
   app.querySelector(`.ex[data-i="${s.items.length - 1}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -704,6 +891,61 @@ async function finish(s) {
   const st = stats(s);
   toast(`Тренировка сохранена: ${st.work} рабочих подходов${st.fails ? `, в отказ ${st.fails}` : ''}`);
   location.hash = '#/hist';
+}
+
+function moveSession(s, ns) {
+  const delta = ns - s.start;
+  s.start = ns;
+  if (s.end) s.end += delta;
+  for (const it of s.items) for (const x of it.sets) if (x.doneAt) x.doneAt += delta;
+}
+
+async function editWhen(s) {
+  if (!s || !s.end) return;
+  const old = new Date(s.start);
+  const r = await sheet({
+    focus: false,
+    title: 'Дата и время',
+    text: 'Длительность и фактический отдых сохранятся. Фаза не изменится.',
+    body: `<label class="muted" style="display:block;font-size:13px;margin-top:8px">Дата<input class="field" type="date" id="wd" max="${dayKey()}" value="${dayKey(new Date(s.start))}"></label>
+      <label class="muted" style="display:block;font-size:13px;margin-top:8px">Время<input class="field" type="time" id="wt" value="${hhmm(s.start)}"></label>`,
+    buttons: [{ key: 'ok', label: 'Сохранить', cls: 'primary' }],
+  });
+  if (r.key !== 'ok') return;
+  const dv = r.el.querySelector('#wd').value;
+  const tv = r.el.querySelector('#wt').value;
+  if (!dv) return toast('Выберите дату');
+  const [y, m, d] = dv.split('-').map(Number);
+  const [hh, mm] = (tv || hhmm(s.start)).split(':').map(Number);
+  if (!y || !m || !d) return toast('Неверная дата');
+  const ns = new Date(y, m - 1, d, hh, mm, old.getSeconds(), old.getMilliseconds()).getTime();
+  if (!Number.isFinite(ns)) return toast('Неверная дата');
+  if (ns > Date.now()) return toast('Дата и время не могут быть в будущем');
+  if (ns === s.start) return toast('Дата не изменилась');
+  moveSession(s, ns);
+  saveNow(); render(true); toast('Дата изменена');
+}
+
+async function editPhase(s) {
+  if (!s) return;
+  const phases = cyclePhases(), cur = s.phaseIndex;
+  const r = await sheet({
+    title: 'Фаза тренировки',
+    text: 'От фазы зависит, из какой тренировки брать рекомендации. Тренировки без фазы считаются отказными.',
+    buttons: phases.map((ph, i) => ({ key: 'p' + i, label: `${cur === i ? '✓ ' : ''}${phaseOptionLabel(phases, i)}` })),
+  });
+  if (!r.key) return;
+  const idx = +r.key.slice(1), ph = phases[idx];
+  if (s.phase === ph && s.phaseIndex === idx) return;
+  if (ph === 'light' && s.items.some((it) => it.sets.some((x) => x.fail))) {
+    const c = await sheet({ title: 'В лёгкой фазе нет отказа', text: 'В тренировке уже отмечены отказные подходы. Сбросить отметки?', buttons: [{ key: 'y', label: 'Сбросить и сделать лёгкой', cls: 'danger' }] });
+    if (c.key !== 'y') return;
+    s.items.forEach((it) => it.sets.forEach((x) => { x.fail = false; }));
+  }
+  s.phase = ph; s.phaseIndex = idx;
+  if (!s.end) s.items.forEach((it) => { if (it.kind !== 'time' && it.hint) it.hint = { text: 'Фаза изменена — веса не пересчитаны, проверьте вручную.' }; });
+  save(); render(true);
+  if (!s.end) toast('Фаза изменена. Веса не пересчитаны.');
 }
 
 // ================= импорт / экспорт =================
@@ -739,7 +981,7 @@ async function importJson(file) {
   if (j && j.v === 1 && Array.isArray(j.sessions)) {
     const r = await sheet({ title: 'Восстановить из копии?', text: `Тренировок в файле: ${j.sessions.filter((s) => s.end).length}. Текущие данные на телефоне будут заменены.`, buttons: [{ key: 'ok', label: 'Восстановить', cls: 'danger' }] });
     if (r.key !== 'ok') return;
-    S = { ...fresh(), ...j, settings: { ...fresh().settings, ...j.settings } }; saveNow(); applyTheme(); toast('Данные восстановлены'); location.hash = '#/'; return render();
+    S = normalize(j); saveNow(); applyTheme(); toast('Данные восстановлены'); location.hash = '#/'; return render();
   }
   if (j && Array.isArray(j.days)) return applyProgram(j, file.name);
   toast('Не узнаю формат файла');
@@ -760,15 +1002,185 @@ async function exportJson() {
   saveNow();
   if (await shareOrDownload(`zal-backup-${dayKey()}.json`, JSON.stringify(S), 'application/json')) { S.settings.lastExport = Date.now(); save(); render(true); }
 }
-function exportCsv() {
-  const rows = [['Дата', 'День', 'Упражнение', '№', 'Тип', 'Вес, кг', 'Повторы', 'Отказ', 'Минуты']];
-  for (const s of finished().reverse()) for (const it of s.items) {
-    let n = { warmup: 0, work: 0, time: 0 };
-    for (const x of it.sets.filter((y) => y.done)) rows.push([dayKey(new Date(s.start)), s.dayName, it.name, ++n[x.type],
-      { warmup: 'подводящий', work: 'рабочий', time: 'время' }[x.type], fmtN(x.w), x.r ?? '', x.fail ? 'да' : '', fmtN(x.min)]);
+const TYPE_LABEL = { warmup: 'подводящий', work: 'рабочий', time: 'время' };
+
+function parseDay(v) {
+  const [y, m, d] = String(v || '').split('-').map(Number);
+  if (!y || !m || !d) return NaN;
+  return new Date(y, m - 1, d).getTime();
+}
+
+function periodRange(kind, d1, d2) {
+  if (kind === 'all') return { from: -Infinity, to: Infinity, label: 'Всё время' };
+  if (kind === 'day') {
+    const a = parseDay(d1);
+    if (!Number.isFinite(a)) return null;
+    return { from: a, to: a + 864e5, label: dFull(a) };
   }
-  const csv = '﻿' + rows.map((r) => r.map((c) => `"${String(c ?? '').replace(/"/g, '""')}"`).join(';')).join('\r\n');
-  shareOrDownload(`zal-${dayKey()}.csv`, csv, 'text/csv');
+  if (kind === 'week') {
+    const a = weekStart(parseDay(d1));
+    if (!Number.isFinite(a)) return null;
+    return { from: a, to: a + 7 * 864e5, label: `${dShort(a)}–${dShort(a + 6 * 864e5)}` };
+  }
+  if (kind === 'month') {
+    const a = monthStart(parseDay(d1));
+    if (!Number.isFinite(a)) return null;
+    const d = new Date(a), b = new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime();
+    return { from: a, to: b, label: d.toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' }) };
+  }
+  let a = parseDay(d1), b = parseDay(d2);
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
+  if (a > b) [a, b] = [b, a];
+  return { from: a, to: b + 864e5, label: `${dFull(a)}–${dFull(b)}` };
+}
+
+function rangeFile(kind, range) {
+  if (kind === 'all') return 'vse';
+  if (kind === 'day') return dayKey(new Date(range.from));
+  if (kind === 'week') return 'week-' + dayKey(new Date(range.from));
+  if (kind === 'month') {
+    const d = new Date(range.from);
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  }
+  return `${dayKey(new Date(range.from))}_${dayKey(new Date(range.to - 864e5))}`;
+}
+
+function restActual(it, j) {
+  const x = it.sets[j];
+  if (!x?.doneAt || x.type === 'time') return null;
+  for (let k = j - 1; k >= 0; k--) {
+    const y = it.sets[k];
+    if (y.doneAt && y.type !== 'time') {
+      const sec = Math.round((x.doneAt - y.doneAt) / 1000);
+      return sec >= 0 && sec <= 6 * 3600 ? sec : null;
+    }
+  }
+  return null;
+}
+
+function durationMin(s) {
+  if (!s.end) return '';
+  const m = mins(s.end - s.start);
+  return m > 6 * 60 ? '' : m;
+}
+
+function sessionRestValues(s) {
+  const out = [];
+  for (const it of s.items) {
+    if (it.kind === 'time') continue;
+    it.sets.forEach((x, j) => { if (x.type === 'work') { const r = restActual(it, j); if (r != null) out.push(r); } });
+  }
+  return out;
+}
+
+function groupPhase(list) {
+  const set = new Set(list.map((s) => s.phase).filter(Boolean));
+  return set.size === 1 ? phaseLabel([...set][0]) : set.size ? 'смешанная' : '';
+}
+
+function summaryMetrics(list) {
+  let work = 0, fails = 0, ton = 0, cardio = 0, dur = 0;
+  const ex = new Set(), rests = [];
+  for (const s of list) {
+    const st = stats(s);
+    work += st.work; fails += st.fails; ton += st.ton;
+    s.items.forEach((it) => {
+      ex.add(it.exId);
+      for (const x of it.sets) if (x.done && x.type === 'time') cardio += x.min || 0;
+    });
+    const d = durationMin(s);
+    if (d !== '') dur += d;
+    rests.push(...sessionRestValues(s));
+  }
+  return { work, fails, ton: Math.round(ton), cardio: Math.round(cardio), dur, ex: ex.size, rest: rests.length ? Math.round(rests.reduce((a, b) => a + b, 0) / rests.length) : '' };
+}
+
+function detailRows(list) {
+  const rows = [['Дата', 'Время', 'Неделя', 'Месяц', 'Тренировка', 'Фаза', 'Упражнение', '№', 'Тип', 'Вес, кг', 'Повторы', 'Отказ', 'Минуты', 'RIR', 'Отдых план', 'Отдых факт, с', 'Тоннаж, кг']];
+  for (const s of list) for (const it of s.items) {
+    let n = { warmup: 0, work: 0, time: 0 };
+    it.sets.forEach((x, j) => {
+      if (!x.done) return;
+      const type = x.type || 'work';
+      const ton = type === 'work' && x.w != null && x.r != null ? fmtN(r2(x.w * x.r)) : '';
+      rows.push([
+        dFull(s.start), hhmm(s.start), `${dShort(weekStart(s.start))}–${dShort(weekStart(s.start) + 6 * 864e5)}`,
+        new Date(s.start).toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' }),
+        s.dayName, phaseLabel(s.phase), it.name, ++n[type], TYPE_LABEL[type] || type,
+        fmtN(x.w), x.r ?? '', x.fail ? 'да' : '', fmtN(x.min), it.plan?.rir ?? '',
+        restTxt(it.plan?.rest), restActual(it, j) ?? '', ton,
+      ]);
+    });
+  }
+  return rows;
+}
+
+function summaryRows(list) {
+  const rows = [['Уровень', 'Период', 'Фаза', 'Тренировок', 'Упражнений', 'Рабочих подходов', 'В отказ', 'Тоннаж, кг', 'Кардио, мин', 'Средний отдых, с', 'Длительность, мин']];
+  for (const s of list) {
+    const m = summaryMetrics([s]);
+    rows.push(['Тренировка', `${dFull(s.start)} ${hhmm(s.start)} · ${s.dayName}`, phaseLabel(s.phase), 1, m.ex, m.work, m.fails, m.ton, m.cardio, m.rest, durationMin(s)]);
+  }
+  const weeks = new Map();
+  for (const s of list) { const k = weekStart(s.start); if (!weeks.has(k)) weeks.set(k, []); weeks.get(k).push(s); }
+  for (const [k, group] of [...weeks.entries()].sort((a, b) => a[0] - b[0])) {
+    const m = summaryMetrics(group);
+    rows.push(['Неделя', `${dShort(k)}–${dShort(k + 6 * 864e5)}`, groupPhase(group), group.length, m.ex, m.work, m.fails, m.ton, m.cardio, m.rest, m.dur]);
+  }
+  const months = new Map();
+  for (const s of list) { const k = monthStart(s.start); if (!months.has(k)) months.set(k, []); months.get(k).push(s); }
+  for (const [k, group] of [...months.entries()].sort((a, b) => a[0] - b[0])) {
+    const m = summaryMetrics(group);
+    rows.push(['Месяц', new Date(k).toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' }), groupPhase(group), group.length, m.ex, m.work, m.fails, m.ton, m.cardio, m.rest, m.dur]);
+  }
+  return rows;
+}
+
+function csvRows(rows) {
+  return '\uFEFF' + rows.map((r) => r.map((c) => `"${String(c ?? '').replace(/"/g, '""')}"`).join(';')).join('\r\n');
+}
+
+async function openExport() {
+  const today = dayKey();
+  const p = sheet({
+    focus: false,
+    title: 'Экспорт истории',
+    text: 'Выберите период и тип файла. CSV откроется в Excel.',
+    body: `<label class="muted" style="display:block;font-size:13px;margin-top:8px">Период
+        <select class="field" id="expKind"><option value="week" selected>Неделя</option><option value="day">День</option><option value="month">Месяц</option><option value="range">Диапазон</option><option value="all">Всё время</option></select></label>
+      <label class="muted" id="expD1L" style="display:block;font-size:13px;margin-top:8px"><span id="expD1T">Любая дата недели</span>
+        <input class="field" type="date" id="expD1" value="${today}"></label>
+      <label class="muted" id="expD2L" hidden style="display:block;font-size:13px;margin-top:8px">По
+        <input class="field" type="date" id="expD2" value="${today}"></label>
+      <label class="muted" style="display:block;font-size:13px;margin-top:8px">Что выгрузить
+        <select class="field" id="expView"><option value="sets">Подробно — подходы</option><option value="summary">Сводка — тренировки, недели, месяцы</option></select></label>
+      <small id="expPrev" style="display:block;margin-top:10px"></small>`,
+    buttons: [{ key: 'go', label: 'Скачать CSV', cls: 'primary' }],
+  });
+  const bg = document.querySelector('.sheet-bg:last-of-type');
+  const q = (sel) => bg.querySelector(sel);
+  const upd = () => {
+    const kind = q('#expKind').value;
+    q('#expD1L').hidden = kind === 'all';
+    q('#expD2L').hidden = kind !== 'range';
+    q('#expD1T').textContent = kind === 'month' ? 'Любая дата месяца' : kind === 'week' ? 'Любая дата недели' : 'Дата';
+    const r = periodRange(kind, q('#expD1').value, q('#expD2').value);
+    q('#expPrev').textContent = r ? `Период: ${r.label}` : 'Выберите дату';
+  };
+  ['#expKind', '#expD1', '#expD2'].forEach((sel) => { q(sel).addEventListener('input', upd); q(sel).addEventListener('change', upd); });
+  upd();
+  const r = await p;
+  if (r.key !== 'go') return;
+  await exportHistory(r.el.querySelector('#expView').value, r.el.querySelector('#expKind').value, r.el.querySelector('#expD1').value, r.el.querySelector('#expD2').value);
+}
+
+async function exportHistory(view, kind, d1, d2) {
+  const range = periodRange(kind, d1, d2);
+  if (!range) return toast('Выберите корректный период');
+  const list = finished().filter((s) => s.start >= range.from && s.start < range.to).sort((a, b) => a.start - b.start);
+  if (!list.length) return toast('За выбранный период нет тренировок');
+  const rows = view === 'summary' ? summaryRows(list) : detailRows(list);
+  await shareOrDownload(`zal-${rangeFile(kind, range)}_${view === 'summary' ? 'svodka' : 'podrobno'}.csv`, csvRows(rows), 'text/csv');
 }
 
 // ================= старт =================
@@ -778,7 +1190,7 @@ function applyTheme() {
 }
 applyTheme();
 render();
-setInterval(() => { if (route.name === 'work' && !document.hidden) { const el = app.querySelector('.top small'); const s = sessionById(route.id); if (el && s && !s.end) el.textContent = 'идёт · ' + elapsed(s); } }, 20000);
+setInterval(() => { if (route.name === 'work' && !document.hidden) { const el = app.querySelector('#wclock'); const s = sessionById(route.id); if (el && s && !s.end) el.textContent = 'идёт · ' + elapsed(s); } }, 20000);
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
 
 // для отладки и тестов

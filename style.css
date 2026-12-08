@@ -40,6 +40,15 @@ small, .muted { color: var(--muted); }
 .hero small { color: inherit; opacity: .85; }
 .hero .go { display: inline-block; margin-top: 10px; font-weight: 700; }
 
+.cyclebar { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; }
+.cyclebar small { font-size: 13px; }
+.phase { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 700; vertical-align: 1px; background: var(--surface2); color: var(--warm); }
+.phase.light { background: var(--accent-soft); color: var(--accent); }
+.phase.hard { background: var(--surface2); color: var(--ink); }
+.histhead { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.histhead h1 { margin: 8px 0 14px; }
+.histhead .btn { min-height: 40px; padding: 0 14px; font-size: 14px; }
+
 .btn { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 0 16px; border-radius: 12px; background: var(--surface2); font-weight: 600; }
 .btn.primary { background: var(--accent); color: var(--accent-ink); }
 .btn.danger { color: var(--fail); }
@@ -52,6 +61,8 @@ small, .muted { color: var(--muted); }
 .top .tt { flex: 1; min-width: 0; }
 .top .tt b { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .top .tt small { display: block; }
+.top .when { color: var(--muted); font-size: inherit; font-weight: inherit; padding: 0; text-align: left; }
+.top .when .pencil { color: var(--muted); opacity: .7; margin-left: 4px; }
 .icon { width: 44px; height: 44px; border-radius: 12px; font-size: 22px; display: inline-flex; align-items: center; justify-content: center; flex: none; }
 .icon:active { background: var(--surface2); }
 
@@ -152,3 +163,4 @@ table.log td:first-child { color: var(--muted); white-space: nowrap; width: 64px
 
 .set-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 0; border-bottom: 1px solid var(--line); }
 .set-row select { min-height: 40px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface2); padding: 0 8px; }
+.set-row .field { min-height: 40px; padding: 8px 10px; }
